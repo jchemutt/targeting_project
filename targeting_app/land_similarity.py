@@ -130,10 +130,18 @@ class LandSimilarity:
         from the wrong location instead of being excluded, corrupting the
         similarity statistics without any indication anything was wrong.
 
+        Points are reprojected to EACH raster's own native CRS inside this
+        loop, rather than once upfront to a single shared CRS. Selected
+        rasters are not guaranteed to share a CRS (e.g. a country layer in
+        a local projected CRS mixed with another in Web Mercator), so
+        indexing with coordinates reprojected only for `rasters[0]` would
+        silently misplace — or entirely miss — points against every other
+        raster that doesn't share that CRS.
+
         Parameters:
             rasters (list[str]): raster file paths.
-            points_gdf (GeoDataFrame): sample points (already reprojected
-                to the rasters' CRS).
+            points_gdf (GeoDataFrame): sample points, in ANY CRS (must
+                have `.crs` set) — reprojected here per-raster.
             output_csv_path (str): where to write the resulting CSV.
 
         Returns:
@@ -156,11 +164,14 @@ class LandSimilarity:
             try:
                 with rasterio.open(raster_path) as src:
                     print(f"Processing raster: {raster_path}")
+                    print(f"  raster CRS: {src.crs}")
+                    raster_points = self.reproject_points(points_gdf, src.crs) \
+                        if points_gdf.crs != src.crs else points_gdf
                     band = src.read(1)
                     height, width = band.shape
                     nodata = src.nodata
                     band_is_float = np.issubdtype(band.dtype, np.floating)
-                    for i, point in enumerate(points_gdf.geometry):
+                    for i, point in enumerate(raster_points.geometry):
                         row, col = src.index(point.x, point.y)
                         if not (0 <= row < height and 0 <= col < width):
                             print(f"Point {point} is outside raster bounds: {raster_path}")
@@ -277,9 +288,12 @@ class LandSimilarity:
             else:
                 print("No raster files found for similarity analysis.")
             gdf = gpd.read_file(json.dumps(self.parameters.get('in_point')))
-            raster_crs = rasterio.open(rasters[0]).crs
-            print(f"Raster CRS: {raster_crs}")
-            gdf = self.reproject_points(gdf, raster_crs)
+            if gdf.crs is None:
+                # Points come from the map/upload as GeoJSON, which is
+                # always WGS84 lon/lat per the GeoJSON spec.
+                gdf = gdf.set_crs("EPSG:4326")
+            # Reprojection now happens per-raster inside sample_rasters(),
+            # since selected rasters aren't guaranteed to share one CRS.
 
             print("Sampling rasters...")
             sample_csv_path = os.path.join(self.ras_temp_path, "temp.csv")
