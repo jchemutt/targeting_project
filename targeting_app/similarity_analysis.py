@@ -1,10 +1,10 @@
 # similarity_analysis.py
 
 import os
+import warnings
 from pathlib import Path
 import numpy as np
 import pandas as pd
-from scipy.spatial.distance import mahalanobis
 import rasterio
 import rasterio.mask
 from rasterio.warp import reproject, Resampling, calculate_default_transform, transform_geom
@@ -196,17 +196,24 @@ def stack_rasters_to_template(file_paths: List[str], aoi_geojson: Optional[dict]
     raster_shape = (t_h, t_w)
     n_pixels = t_h * t_w
 
+    # Pre-allocate the full (n_pixels x n_bands) array and fill it by
+    # column instead of pd.concat-ing one-column DataFrames in a loop.
+    # Repeated concat reallocates and copies the whole growing frame on
+    # every iteration (effectively O(n_bands^2) in total data copied), so
+    # for a high-resolution raster (millions of pixels) that overhead
+    # alone could dominate runtime before any real computation happens.
     df_cols = [Path(file_paths[0]).stem]
-    df = pd.DataFrame(t_arr.reshape(-1))
+    stack = np.empty((n_pixels, len(file_paths)), dtype=np.float32)
+    stack[:, 0] = t_arr.reshape(-1)
 
-    for fp in file_paths[1:]:
+    for band_idx, fp in enumerate(file_paths[1:], start=1):
         arr, tr, crs, nd, w, h = read_raster_with_nodata(fp, aoi_geojson=aoi_geojson)
         if (crs != t_crs) or (tr != t_transform) or (w != t_w) or (h != t_h):
             arr = reproject_to_match(arr, tr, crs, t_transform, t_crs, t_w, t_h)
-        df = pd.concat([df, pd.DataFrame(arr.reshape(-1))], axis=1)
+        stack[:, band_idx] = arr.reshape(-1)
         df_cols.append(Path(fp).stem)
 
-    df.columns = df_cols
+    df = pd.DataFrame(stack, columns=df_cols)
 
     # Final safety check
     if df.shape[0] != n_pixels:
@@ -313,12 +320,24 @@ def calculate_mahalanobis(threshold_df: pd.DataFrame,
     else:
         inv_cov = np.eye(n_vars, dtype="float32")
 
-    # Compute distances
+    # Compute distances — vectorized instead of a per-pixel Python loop
+    # calling scipy.spatial.distance.mahalanobis one row at a time. That
+    # loop's per-call overhead (Python dispatch + a fresh tiny numpy op
+    # every iteration) dominates runtime once a raster reaches millions
+    # of pixels, which is exactly the "high resolution is slow" case.
+    # Mahalanobis distance is just sqrt((x-mu) @ inv_cov @ (x-mu)^T), and
+    # that's the same formula for every pixel, so it can be computed for
+    # all valid pixels in one matrix multiply.
     out_dist = np.full(n_pixels, np.nan, dtype=np.float32)
-    for i in range(n_pixels):
-        row = df_values[i]
-        if not np.any(np.isnan(row)):
-            out_dist[i] = mahalanobis(row, mu, inv_cov)
+    valid_mask = ~np.isnan(df_values).any(axis=1)
+    if valid_mask.any():
+        diff = (df_values[valid_mask] - mu).astype(np.float64, copy=False)
+        # (diff @ inv_cov) then row-wise dot with diff again == the
+        # diagonal of diff @ inv_cov @ diff.T, without materializing the
+        # full n_valid x n_valid matrix.
+        d2 = np.einsum('ij,jk,ik->i', diff, inv_cov, diff)
+        d2 = np.clip(d2, 0, None)  # guard tiny negative values from float error
+        out_dist[valid_mask] = np.sqrt(d2).astype(np.float32)
 
     mahal_raster = out_dist.reshape(H, W)
 
@@ -366,7 +385,15 @@ def calculate_mess(threshold_df: pd.DataFrame,
     z = (df_values - mu.reshape(1, -1)) / sigma.reshape(1, -1)
     # Any NaN row -> overall NaN
     z[np.isnan(z).any(axis=1)] = np.nan
-    mess_vec = np.nanmin(z, axis=1)  # min across variables
+    # Rows that are now entirely NaN (any masked/NoData pixel) make
+    # np.nanmin emit "All-NaN slice encountered" — expected and harmless
+    # here (that's exactly how a masked pixel is meant to end up NaN in
+    # the output), but noisy on every run since some masked pixels are
+    # normal for real rasters. Suppress just that specific, anticipated
+    # warning rather than the fallback of leaving it to spam the logs.
+    with np.errstate(invalid="ignore"), warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message="All-NaN slice encountered")
+        mess_vec = np.nanmin(z, axis=1)  # min across variables
 
     mess_raster = mess_vec.reshape(H, W)
 
