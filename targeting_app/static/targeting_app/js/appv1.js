@@ -952,7 +952,32 @@ $(document).ready(function () {
     });
     html += "</tbody></table>";
 
-    const desc = Object.assign({}, m.descriptive || {}, m.curated || {});
+    // See the identical fix/comment in similarity_page.js's renderMetaTable:
+    // descriptive keys (auto-parsed from the raster's embedded Esri XML,
+    // e.g. "Title", "Abstract", "Credit", "Keywords") don't share a name
+    // with the curated keys meaning the same thing (title, description,
+    // source, notes), so Object.assign(descriptive, curated) never
+    // actually overrides anything — it just unions both objects, making a
+    // corrected title look like it was appended below the original wrong
+    // one instead of replacing it.
+    const CURATED_OVERRIDES = {
+      Title: 'title',
+      Abstract: 'description',
+      Credit: 'source',
+      'Units (declared)': 'units',
+      Keywords: 'notes',
+    };
+    const curatedVals = m.curated || {};
+    const descriptiveVals = m.descriptive || {};
+    const desc = {};
+    Object.keys(descriptiveVals).forEach((k) => {
+      const curatedKey = CURATED_OVERRIDES[k];
+      if (curatedKey && curatedVals[curatedKey]) return; // superseded below
+      desc[k] = descriptiveVals[k];
+    });
+    EDITABLE_METADATA_FIELDS.forEach(({ key, label }) => {
+      if (curatedVals[key]) desc[label] = curatedVals[key];
+    });
     const descKeys = Object.keys(desc);
     if (descKeys.length) {
       html += '<h6 class="mt-3 mb-1">Description &amp; source</h6><table class="table table-sm meta-table"><tbody>';

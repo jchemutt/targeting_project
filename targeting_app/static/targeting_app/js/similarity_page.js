@@ -131,7 +131,38 @@ document.addEventListener('DOMContentLoaded', () => {
     rows.forEach(([k, v]) => { html += `<tr><th>${escHtml(k)}</th><td>${escHtml(String(v))}</td></tr>`; });
     html += "</tbody></table>";
 
-    const desc = Object.assign({}, m.descriptive || {}, m.curated || {});
+    // A curated correction is supposed to REPLACE the auto-derived
+    // (descriptive) value for the same concept, but descriptive keys
+    // (parsed from the raster's embedded Esri XML, e.g. "Title",
+    // "Abstract", "Credit", "Keywords") don't share a name with the
+    // curated keys that mean the same thing (title, description, source,
+    // notes). `Object.assign({}, descriptive, curated)` only overrides on
+    // an exact key match, so with no matching keys it was a no-op for
+    // "overriding" purposes — it just unioned the two objects, which is
+    // why a corrected title showed up as a NEW row underneath the
+    // original (wrong) "Title" row instead of replacing it.
+    const CURATED_OVERRIDES = {
+      Title: 'title',
+      Abstract: 'description',
+      Credit: 'source',
+      'Units (declared)': 'units',
+      Keywords: 'notes',
+    };
+    const curatedVals = m.curated || {};
+    const descriptiveVals = m.descriptive || {};
+    const desc = {};
+    Object.keys(descriptiveVals).forEach((k) => {
+      const curatedKey = CURATED_OVERRIDES[k];
+      if (curatedKey && curatedVals[curatedKey]) return; // superseded below
+      desc[k] = descriptiveVals[k];
+    });
+    // Add curated fields under their proper labels (including ones with
+    // no descriptive counterpart at all, e.g. category/contact/license),
+    // using the same labels as the edit form so a field reads the same
+    // whether you're viewing or editing it.
+    EDITABLE_METADATA_FIELDS.forEach(({ key, label }) => {
+      if (curatedVals[key]) desc[label] = curatedVals[key];
+    });
     const dkeys = Object.keys(desc);
     if (dkeys.length) {
       html += '<h6 class="mt-3 mb-1">Description &amp; source</h6><table class="table table-sm meta-table"><tbody>';
