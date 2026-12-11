@@ -1851,6 +1851,26 @@ def aoi_histogram(request):
                             status=500)
 
 
+def _json_safe(value):
+    """Recursively replace NaN/+-inf floats with None.
+
+    Python's json.dumps() (and Django's JsonResponse, which uses it)
+    serializes float('nan')/float('inf') as the bare tokens NaN/Infinity
+    by default - valid Python, but not valid JSON per spec, so a
+    browser's strict JSON.parse() rejects the response outright. Call
+    this on any dict/list about to go into a JsonResponse that might
+    contain raster-derived floats (band statistics, declared NoData,
+    etc.), since those are exactly the values that can end up NaN.
+    """
+    if isinstance(value, float):
+        return None if (math.isnan(value) or math.isinf(value)) else value
+    if isinstance(value, dict):
+        return {k: _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v) for v in value]
+    return value
+
+
 def _parse_esri_metadata(full_path: str) -> dict:
     """Best-effort descriptive metadata from an ArcGIS .xml sidecar.
 
@@ -2025,6 +2045,20 @@ def layer_metadata(request):
         if descriptive:
             meta['descriptive'] = descriptive
 
+        # Several fields above can end up as a NaN or +/-inf float: GDAL
+        # sometimes stores STATISTICS_MEAN/MIN/MAX/STDDEV tags as the
+        # literal string "nan" (e.g. stats computed over a band that's
+        # effectively all-NoData), and some rasters in this project
+        # declare NaN itself as their NoData value (ds.nodata). Python's
+        # float("nan") and json.dumps() both accept these silently
+        # (json.dumps emits the bare, non-standard token NaN by default),
+        # but that output isn't valid JSON per spec, so the browser's
+        # JSON.parse() correctly rejects it - which is exactly the
+        # "Unexpected token 'N' ... is not valid JSON" error. Replace any
+        # such value with null before serializing, recursively, since the
+        # offending field isn't always the same one for every raster.
+        meta = _json_safe(meta)
+
         resp = JsonResponse(meta, json_dumps_params={'indent': 2})
         if request.GET.get('download'):
             stem = os.path.splitext(os.path.basename(full_path))[0]
@@ -2120,7 +2154,19 @@ def get_directory_contents(request):
     if os.path.exists(config_file_path):
         with open(config_file_path, 'r') as f:
             config_data = json.load(f)
-    value_lookup = {item['name']: item for item in config_data}
+    # Two lookups: by full relative path (preferred — unambiguous even when
+    # two different countries' datasets share the exact same filename) and
+    # by bare filename (legacy fallback, for values.json entries that only
+    # record "name" and predate the "path" field). Filenames used to be
+    # globally unique by accident (each one was prefixed with its country,
+    # e.g. "ghana_x.tif" vs "kenya_x.tif"), so a name-only lookup never
+    # collided. That stops being true the moment two country folders adopt
+    # the same filename (e.g. both renamed to a shared "climate_x.tif"
+    # category name) — at that point a name-only lookup can't tell them
+    # apart and one country silently gets the other's thresholds. Path
+    # lookup is checked first specifically to avoid that.
+    path_lookup = {item['path']: item for item in config_data if item.get('path')}
+    name_lookup = {item['name']: item for item in config_data if item.get('name')}
 
     contents = []
     for item in os.listdir(full_path):
@@ -2128,7 +2174,8 @@ def get_directory_contents(request):
         if os.path.isdir(item_path):
             contents.append({'name': item, 'type': 'directory'})
         elif os.path.isfile(item_path) and item.lower().endswith('.tif'):
-            cfg = value_lookup.get(item, {})
+            rel_path = os.path.join(path.strip('/'), item).replace('\\', '/')
+            cfg = path_lookup.get(rel_path) or name_lookup.get(item, {})
             contents.append({
                 'name': item,
                 'type': 'file',
