@@ -1,5 +1,6 @@
 data.json
 smtp_config.json
+values.json
 
 # Byte-compiled / optimized / DLL files
 __pycache__/
@@ -118,3 +119,4 @@ target/
 # Database backups
 *.bak
 *.backup
+
