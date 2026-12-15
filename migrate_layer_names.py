@@ -70,6 +70,54 @@ def rel_path(data_dir, abs_path):
     return os.path.relpath(abs_path, data_dir).replace(os.sep, "/")
 
 
+def sidecar_rename_pairs(old_name, new_name):
+    """(old filename, new filename) pairs for every sidecar that's keyed off
+    a raster's filename, besides the raster itself.
+
+    Three things in this project actually read metadata/stats from a file
+    named after the raster, and none of them were renamed by an earlier
+    version of this script - only the curated .meta.json was:
+      - <raster>.meta.json       - curated metadata (title/source/units/...)
+      - <raster>.xml / <stem>.xml / <stem>_tif.xml
+                                 - ArcGIS ISO-19115 descriptive metadata,
+                                   read by views.py's _parse_esri_metadata()
+      - <raster>.aux.xml         - GDAL's own PAM sidecar, auto-read by
+                                   rasterio/GDAL when the .tif is opened,
+                                   holding cached STATISTICS_MIN/MAX tags
+    Leaving any of these under the OLD filename after the .tif is renamed
+    orphans it: the code looks for it next to the (now renamed) raster
+    under the NEW name and finds nothing, silently falling back to "no
+    descriptive metadata" or recomputed-from-scratch statistics.
+
+    Three more are carried along too even though nothing currently reads
+    them for correctness - leaving them mismatched is just untidy/wasteful,
+    not broken:
+      - <raster>.tif.ovr   - external overview/pyramid file. GDAL
+                             auto-discovers this by basename match, same
+                             as .aux.xml, so a stranded old-named one means
+                             GDAL silently stops using the pre-built
+                             overviews for this raster (slower renders,
+                             not wrong data).
+      - <raster>.tfw       - world file (georeferencing). Redundant with
+                             the CRS/transform already embedded in the
+                             GeoTIFF; nothing in this app reads it.
+      - <raster>.rft.xml   - ArcGIS raster-function-template file; nothing
+                             in this app reads it either.
+    """
+    old_stem = os.path.splitext(old_name)[0]
+    new_stem = os.path.splitext(new_name)[0]
+    return [
+        (old_stem + ".meta.json", new_stem + ".meta.json"),
+        (old_name + ".xml", new_name + ".xml"),
+        (old_stem + "_tif.xml", new_stem + "_tif.xml"),
+        (old_stem + ".xml", new_stem + ".xml"),
+        (old_name + ".aux.xml", new_name + ".aux.xml"),
+        (old_name + ".ovr", new_name + ".ovr"),
+        (old_stem + ".tfw", new_stem + ".tfw"),
+        (old_stem + ".rft.xml", new_stem + ".rft.xml"),
+    ]
+
+
 def cmd_backfill(args):
     with open(args.values_json, "r", encoding="utf-8") as fh:
         data = json.load(fh)
@@ -163,11 +211,13 @@ def cmd_rename(args):
         new_rel = rel_path(args.data_dir, new_abs)
         print(f"{old_rel}  ->  {new_rel}")
 
-        old_sidecar = os.path.splitext(old_abs)[0] + ".meta.json"
-        new_sidecar = os.path.splitext(new_abs)[0] + ".meta.json"
-        has_sidecar = os.path.isfile(old_sidecar)
-        if has_sidecar:
-            print(f"    + sidecar: {os.path.basename(old_sidecar)} -> {os.path.basename(new_sidecar)}")
+        sidecars_to_rename = []
+        for old_fn, new_fn in sidecar_rename_pairs(old_name, new_name):
+            old_sidecar = os.path.join(folder, old_fn)
+            new_sidecar = os.path.join(folder, new_fn)
+            if os.path.isfile(old_sidecar):
+                sidecars_to_rename.append((old_sidecar, new_sidecar))
+                print(f"    + sidecar: {old_fn} -> {new_fn}")
 
         entry = by_path.get(old_rel) or by_name.get(old_name)
         if entry:
@@ -178,7 +228,7 @@ def cmd_rename(args):
 
         if args.apply:
             os.rename(old_abs, new_abs)
-            if has_sidecar:
+            for old_sidecar, new_sidecar in sidecars_to_rename:
                 os.rename(old_sidecar, new_sidecar)
             if entry:
                 entry["name"] = new_name
@@ -194,6 +244,85 @@ def cmd_rename(args):
     else:
         print("Dry run - no files renamed, nothing written. "
               "Re-run with --apply once this plan looks right.")
+
+
+def build_any_file_index(data_dir):
+    """Map bare filename -> list of absolute paths, for EVERY file under
+    data_dir (not just .tif). Used by fix-sidecars to locate sidecars by
+    their OLD (still globally-unique, pre-rename) filename, instead of by
+    the new filename - which is no longer safe to search on once several
+    countries intentionally share the same new bare name."""
+    index = {}
+    for root, _dirs, files in os.walk(data_dir):
+        for f in files:
+            index.setdefault(f, []).append(os.path.join(root, f))
+    return index
+
+
+def cmd_fix_sidecars(args):
+    """Repair a machine where rasters were already renamed (by an older
+    version of this script, or by hand) without their ArcGIS .xml /
+    GDAL .aux.xml sidecars following along. Uses the same mapping CSV as
+    the original rename - the .tif itself is NOT touched here, only
+    whatever same-named sidecar files are still sitting under their old
+    name.
+
+    Locates each sidecar by its OLD filename (still globally unique
+    pre-rename), not by the new one: searching by new filename breaks as
+    soon as more than one country's .tif has already been renamed to that
+    shared new name, because this project's whole point is that several
+    countries now share the same new bare filename (e.g. every country's
+    evapo-transpiration layer becomes climate_annual_evapo_transpiration.tif).
+    That made the previous version of this command non-deterministic -
+    whichever row happened to resolve to a single match at the moment it
+    ran would succeed, while others silently never got a chance once a
+    second same-named .tif appeared on disk.
+    """
+    any_index = build_any_file_index(args.data_dir)
+
+    with open(args.mapping_csv, newline="", encoding="utf-8") as fh:
+        plan = [row for row in csv.DictReader(fh)
+                if row.get("old_name", "").strip() and row.get("new_name", "").strip()]
+
+    fixed, ambiguous, none_found = 0, 0, 0
+    for row in plan:
+        old_name = row["old_name"].strip()
+        new_name = row["new_name"].strip()
+        if not new_name.lower().endswith(".tif"):
+            new_name += ".tif"
+
+        any_found = False
+        for old_fn, new_fn in sidecar_rename_pairs(old_name, new_name):
+            matches = any_index.get(old_fn, [])
+            if not matches:
+                continue
+            if len(matches) != 1:
+                print(f"SKIP {old_fn}: exists in multiple folders "
+                      f"({[rel_path(args.data_dir, p) for p in matches]}) - "
+                      f"resolve manually.")
+                ambiguous += 1
+                continue
+
+            folder = os.path.dirname(matches[0])
+            old_path = matches[0]
+            new_path = os.path.join(folder, new_fn)
+            if os.path.exists(new_path):
+                print(f"SKIP (destination exists): {rel_path(args.data_dir, new_path)}")
+                continue
+            print(f"{rel_path(args.data_dir, old_path)}  ->  {rel_path(args.data_dir, new_path)}")
+            any_found = True
+            if args.apply:
+                os.rename(old_path, new_path)
+
+        if any_found:
+            fixed += 1
+        else:
+            none_found += 1
+
+    print(f"\n{fixed} dataset(s) had sidecar(s) relocated, {ambiguous} ambiguous (skipped), "
+          f"{none_found} had none to move.")
+    if not args.apply:
+        print("Dry run - nothing moved. Re-run with --apply once this looks right.")
 
 
 def main():
@@ -223,6 +352,14 @@ def main():
     p2.add_argument("mapping_csv")
     p2.add_argument("--apply", action="store_true", help="Rename files and write changes (default: dry run / preview only).")
     p2.set_defaults(func=cmd_rename)
+
+    p3 = sub.add_parser("fix-sidecars", parents=[common],
+                         help="Repair a machine where rasters were already renamed without "
+                              "their .xml/.aux.xml sidecars following along. Takes the same "
+                              "mapping CSV as 'rename'; does not touch the .tif files.")
+    p3.add_argument("mapping_csv")
+    p3.add_argument("--apply", action="store_true", help="Move sidecar files (default: dry run / preview only).")
+    p3.set_defaults(func=cmd_fix_sidecars)
 
     args = parser.parse_args()
     args.func(args)
